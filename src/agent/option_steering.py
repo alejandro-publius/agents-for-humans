@@ -1,5 +1,4 @@
-"""Tool-level steering: the drafted option must be the policy engine's first feasible option, and
-a draft that needs a rider decision (after dark, last train) pauses the run with a real Interrupt.
+"""Pause at draft_message or a direct Plan when the policy flags a rider decision.
 
 Built on ``strands.vended_plugins.steering`` (verified in the installed SDK 1.55.1):
 ``steer_before_tool`` returns ``Proceed``, ``Guide`` (cancel with feedback; the model retries) or
@@ -8,9 +7,8 @@ Built on ``strands.vended_plugins.steering`` (verified in the installed SDK 1.55
 Attached with ``Agent(plugins=[handler])``.
 
 Answers are remembered per case key in ``agent.state["decisions"]`` (persisted by the session
-manager) and mirrored into the ``decisions`` dict the caller passes, so an identical case does
-not interrupt again: an accepted case proceeds silently, a declined case is steered to
-mitigation_trip silently.
+manager) and mirrored into the ``decisions`` dict the caller passes. The final verifier applies
+the card's selected route or withholds directions when the rider declined the fallback.
 """
 
 from __future__ import annotations
@@ -21,7 +19,7 @@ from typing import Any
 from strands.vended_plugins.steering.core.action import Guide, Interrupt, Proceed
 from strands.vended_plugins.steering.core.handler import SteeringHandler
 
-from agent.schema import normalize_option
+from agent.schema import Plan, normalize_option
 from agent.tracing import span_event
 
 STEERED_TOOL = "draft_message"
@@ -52,43 +50,53 @@ class OptionOrderSteering(SteeringHandler):
 
     # --- remembered answers ------------------------------------------------------------------
     def stored_answer(self, agent: Any) -> str | None:
-        if not self.case_key:
+        if not self.case_key or not self.decision_flags:
             return None
         state = agent.state.get(STATE_KEY) or {}
-        return state.get(self.case_key) or self.decisions.get(self.case_key)
+        if not isinstance(state, dict):
+            return None
+        saved = state.get(self.case_key)
+        local = self.decisions.get(self.case_key)
+        if saved is not None and local is not None and saved != local:
+            return None
+        answer = local if local is not None else saved
+        return answer if answer in ("accept", "decline") else None
 
     def remember(self, agent: Any, answer: str) -> None:
         if not self.case_key:
             return
-        state = dict(agent.state.get(STATE_KEY) or {})
+        saved = agent.state.get(STATE_KEY)
+        state = dict(saved) if isinstance(saved, dict) else {}
         state[self.case_key] = answer
         agent.state.set(STATE_KEY, state)
         self.decisions[self.case_key] = answer
-        if answer == "decline":
-            self.required_option = "mitigation_trip"
 
     # --- steering ------------------------------------------------------------------------------
     async def steer_before_tool(self, *, agent: Any, tool_use: dict[str, Any], **kwargs: Any):
-        if tool_use.get("name") != STEERED_TOOL or self.required_option is None:
-            return Proceed(reason="not the drafting tool")
+        name = tool_use.get("name")
+        if name not in (STEERED_TOOL, Plan.__name__) or self.required_option is None:
+            return Proceed(reason="no route decision on this tool")
         answer = self.stored_answer(agent)
-        if answer == "decline":
-            self.required_option = "mitigation_trip"
-        proposed = normalize_option(str((tool_use.get("input") or {}).get("option", "")))
-        if proposed != self.required_option:
-            self.guides.append({"proposed": proposed, "required": self.required_option})
-            span_event("steering.guide", {"proposed": proposed, "required": self.required_option})
-            return Guide(
-                reason=(
-                    f"'{proposed}' is not BART's first feasible option for this outage; "
-                    f"call draft_message again with option='{self.required_option}'."
-                )
-            )
+        # A model can call the structured Plan tool without ever drafting.
+        # Both paths must pause before a route can reach the rider.
         if self.decision_flags and answer is None:
             self.interrupts.append({"case_key": self.case_key, "flags": self.decision_flags})
             span_event("steering.interrupt", {"case_key": self.case_key, "flags": self.decision_flags})
-            # The vended Interrupt action requires a string reason (pydantic), and the vended handler
-            # swallows handler exceptions and lets the tool proceed, so the card goes in as JSON text.
             return Interrupt(reason=json.dumps(self.card or {"flags": self.decision_flags}))
+        if name == Plan.__name__:
+            return Proceed(reason="the final verifier checks the structured plan")
+        required = self.card.get("decline_option") if answer == "decline" else self.required_option
+        if required is None:
+            return Proceed(reason="no route will be delivered after declining the fallback")
+        proposed = normalize_option(str((tool_use.get("input") or {}).get("option", "")))
+        if proposed != required:
+            self.guides.append({"proposed": proposed, "required": required})
+            span_event("steering.guide", {"proposed": proposed, "required": required})
+            return Guide(
+                reason=(
+                    f"The required option for this decision is '{required}'. "
+                    f"Call draft_message again with option='{required}'."
+                )
+            )
         self.proceeds += 1
-        return Proceed(reason="option is BART's first feasible option")
+        return Proceed(reason="option matches the decision")

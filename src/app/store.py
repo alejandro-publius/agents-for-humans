@@ -50,6 +50,13 @@ CREATE TABLE IF NOT EXISTS inbox (
     source TEXT NOT NULL,
     sent INTEGER NOT NULL
 );
+-- A stale POST /decisions/{id} must never answer a new card after an inbox reset.
+-- Seed from existing IDs so installations with the original inbox need no table rebuild.
+CREATE TABLE IF NOT EXISTS inbox_sequence (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    last_id INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO inbox_sequence SELECT 1, COALESCE(MAX(id), 0) FROM inbox;
 """
 
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -160,8 +167,11 @@ class RiderStore:
             if c == "affected":
                 values[i] = "unknown" if values[i] is None else ("yes" if values[i] else "no")
         with self.conn:
+            self.conn.execute("UPDATE inbox_sequence SET last_id = last_id + 1")
             cur = self.conn.execute(
-                f"INSERT INTO inbox ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})", values
+                f"INSERT INTO inbox (id, {', '.join(cols)}) "
+                f"SELECT last_id, {', '.join('?' for _ in cols)} FROM inbox_sequence",
+                values,
             )
         return int(cur.lastrowid)
 
@@ -190,23 +200,33 @@ class RiderStore:
         rows = [r for r in self.inbox() if r["id"] == row_id]
         return rows[0] if rows else None
 
-    def answer_decision(self, row_id: int, answer: str, message: str | None, condition: str) -> None:
+    def answer_decision(
+        self,
+        row: dict[str, Any],
+        answer: str,
+        message: str | None,
+        condition: str,
+        option: str | None,
+        reasoning: str,
+    ) -> None:
+        """Record the answer and the delivered route together. The initial card already counted as sent."""
         with self.conn:
+            updated = self.conn.execute(
+                "UPDATE inbox SET answer=?, message=?, condition=?, top_option=?, reasoning=? "
+                "WHERE id=? AND interrupt_id=? AND condition='pending_decision' AND answer IS NULL",
+                (answer, message, condition, option, reasoning, row["id"], row["interrupt_id"]),
+            )
+            if not updated.rowcount:
+                raise ValueError(f"inbox row {row['id']} is not a pending decision")
+            prefs = self.preferences(row["rider_id"])
+            prefs.setdefault("decisions", {})[row["card"]["case_key"]] = answer
             self.conn.execute(
-                "UPDATE inbox SET answer=?, message=?, condition=?, sent=1 WHERE id=?",
-                (answer, message, condition, row_id),
+                "UPDATE riders SET preferences=? WHERE id=?", (json.dumps(prefs), row["rider_id"])
             )
 
     # --- remembered decisions (stored with the rider's preferences) ---------------------------
     def decisions(self, rider_id: str) -> dict[str, str]:
         return dict(self.preferences(rider_id).get("decisions") or {})
-
-    def remember_decision(self, rider_id: str, key: str, answer: str) -> None:
-        prefs = self.preferences(rider_id)
-        prefs.setdefault("decisions", {})[key] = answer
-        self.ensure_rider(rider_id)
-        with self.conn:
-            self.conn.execute("UPDATE riders SET preferences=? WHERE id=?", (json.dumps(prefs), rider_id))
 
     def clear_inbox(self) -> None:
         with self.conn:

@@ -18,9 +18,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from agent.core import AgentConfig
-from agent.decision_card import case_key
+from agent.decision_card import build_card, decision_flags
 from agent.mock_model import MockModel
 from agent.outage_parser import parse_and_validate
 from agent.run import reopen_paused_run, resume_run, run_with_decision
@@ -38,19 +39,13 @@ SYNTHETIC_ARCHIVE = REPO_ROOT / "fixtures" / "bart" / "archive_synthetic.json"
 SESSIONS_DIR = REPO_ROOT / "data" / "sessions"
 
 
-def session_id_for(rider_id: str, trip_id: int, key: str) -> str:
-    import hashlib
-
-    return f"{rider_id}-{trip_id}-{hashlib.sha1(key.encode()).hexdigest()[:10]}"
-
-
 def echo_model(decision: Decision, station: str, elevator: str, *, resume: bool = False) -> MockModel:
     """Offline stand-in: a scripted model that drafts the policy engine's top option using BART's text.
     With resume=True only the Plan turn is scripted (the draft happened before the pause)."""
     top = decision.top_option or "mitigation_trip"
-    documented = decision.documented_option or {}
-    steps = [documented.get("text") or "Contact the Station Agent for assistance."]
-    minutes = next((o.added_minutes for o in decision.ranked_options if o.option == top), None)
+    route = next((o for o in decision.ranked_options if o.option == top and o.feasible), None)
+    steps = [route.text if route else "Contact the Station Agent for assistance."]
+    minutes = route.added_minutes if route else None
     message = f"{steps[0]} ({top.replace('_', ' ')})"
     draft = {
         "type": "tool_use",
@@ -104,7 +99,7 @@ def replay(
     sessions_dir: Path | None = None,
 ) -> dict[str, Any]:
     client = BartClient(api_key=None)
-    provider = "mock" if provider_model is None else "bedrock"
+    provider = "mock" if provider_model is None or isinstance(provider_model, MockModel) else "bedrock"
     stats = {"snapshots": 0, "new_outages": 0, "decisions": 0, "sent": 0, "pending": 0, "provider": provider}
     sessions_dir = Path(sessions_dir) if sessions_dir else SESSIONS_DIR
     source = f"archive:{manifest.name}"
@@ -139,10 +134,12 @@ def replay(
                     if affected is not False and decision.top_option:
                         echo = echo_model(decision, parsed.station_abbr, parsed.kb_elevator)
                         model = provider_model or echo
-                        key = case_key(decision.station, decision.elevator, decision.condition)
+                        # Each pause owns its SDK session. Replaying an archive
+                        # must not feed a new prompt to an unanswered interrupt.
+                        # Only explicit choices carry over via the rider store.
                         cfg = AgentConfig(
                             decisions=store.decisions(row["rider_id"]),
-                            session_id=session_id_for(row["rider_id"], row["id"], key),
+                            session_id=uuid4().hex if decision_flags(decision) else None,
                             session_dir=str(sessions_dir),
                         )
                         report = run_with_decision(
@@ -150,6 +147,11 @@ def replay(
                         )
                         mechanisms = report.mechanisms
                         message = (report.final_plan or {}).get("message")
+                        if report.final_plan:
+                            top = report.final_plan["option"]
+                        elif mechanisms.get("held_after_decline"):
+                            condition, top = "declined", None
+                            reasoning = "The rider declined this option. No route sent."
                         if report.error:
                             reasoning += f"; agent error: {report.error}"
                         if report.paused:
@@ -193,16 +195,26 @@ def answer_pending(
 ) -> dict[str, Any]:
     """The rider answers a decision card: reopen the persisted session, resume, store the answer."""
     row = store.inbox_row(row_id)
-    if row is None or row["condition"] != "pending_decision" or not row["session_id"]:
+    if (
+        row is None
+        or row["condition"] != "pending_decision"
+        or not row["session_id"]
+        or not row["interrupt_id"]
+        or row["answer"] is not None
+    ):
         raise ValueError(f"inbox row {row_id} is not a pending decision")
     if answer not in ("accept", "decline"):
         raise ValueError("answer must be 'accept' or 'decline'")
-    trip_row = next(t for t in store.trips(row["rider_id"]) if t["id"] == row["trip_id"])
+    trip_row = next((t for t in store.trips(row["rider_id"]) if t["id"] == row["trip_id"]), None)
+    if not trip_row:
+        raise ValueError("The trip for this decision is no longer registered.")
     trip = store.as_policy_trip(trip_row)
     when = datetime.fromisoformat(row["at"]).astimezone(PACIFIC)
     parsed = parse_and_validate(row["fragment"])
     outage = Outage(parsed.station_abbr, parsed.kb_elevator, row["fragment"])
     decision = assess(trip, outage, when, BartClient())
+    if row["card"] != build_card(decision, trip):
+        raise ValueError("The trip or available options changed. Replay the archive for a new card.")
     cfg = AgentConfig(
         decisions=store.decisions(row["rider_id"]),
         session_id=row["session_id"],
@@ -213,10 +225,15 @@ def answer_pending(
         trip, row["fragment"], parsed.as_label(), decision, row["interrupt_id"], model, config=cfg
     )
     resumed = resume_run(report, answer)
-    key = case_key(decision.station, decision.elevator, decision.condition)
-    store.remember_decision(row["rider_id"], key, answer)
     message = (resumed.final_plan or {}).get("message")
-    store.answer_decision(row_id, answer, message, decision.condition if message else "pending_decision")
+    option = (resumed.final_plan or {}).get("option")
+    if resumed.mechanisms.get("held_after_decline"):
+        condition, reasoning = "declined", "The rider declined this option. No route sent."
+    elif resumed.final_plan:
+        condition, reasoning = decision.condition, f"Rider answer: {answer}. Sent instructions for {option}."
+    else:
+        condition, reasoning = "no_plan", resumed.error or "No route sent."
+    store.answer_decision(row, answer, message, condition, option, reasoning)
     return {"row_id": row_id, "answer": answer, "message": message, "error": resumed.error}
 
 

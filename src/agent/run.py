@@ -6,9 +6,8 @@ Order of decisions:
     2. Code runs the policy engine: affected?, condition, documented option, ranked options,
        minutes, flags. This is the ground truth the steering handler enforces.
     3. The model runs with the tools and must end with a Plan.
-    4. Code verifies the Plan against the decision: the option must be the top feasible option and
-       the minutes must be the computed ones. Disagreements are corrected and recorded; the model's
-       original proposal is kept for the evals.
+    4. Code checks the Plan against the rider's choice for flagged trips and the policy ranking
+       otherwise. A missing answer blocks delivery. The original proposal is kept for the evals.
 """
 
 from __future__ import annotations
@@ -20,12 +19,12 @@ from typing import Any
 from strands.types.exceptions import StructuredOutputException
 
 from agent.core import AgentConfig, BuiltAgent, build_agent
-from agent.decision_card import build_card, case_key, decision_flags
+from agent.decision_card import build_card, decision_flags, rider_option
 from agent.outage_parser import parse_and_validate
 from agent.schema import Plan, normalize_option
 from agent.scrub import unknown_station_codes
 from bart import BartClient
-from policy import Decision, Outage, Trip, assess, assess_condition
+from policy import Decision, Outage, RankedOption, Trip, assess, assess_condition
 
 
 @dataclass
@@ -63,14 +62,17 @@ class RunReport:
         return data
 
 
-def verify_plan(plan: Plan, decision: Decision) -> tuple[Plan, Verification]:
-    """Code decides: option and minutes come from the policy engine, whatever the model said."""
+def verify_plan(
+    plan: Plan, decision: Decision, *, selected: RankedOption | None = None
+) -> tuple[Plan, Verification]:
+    """Use the rider's selection when a card was answered, otherwise the policy ranking."""
     corrections: list[str] = []
     proposed = normalize_option(plan.option)
-    top = decision.top_option
+    top = selected.option if selected else decision.top_option
     option_ok = proposed == top
     if not option_ok and top is not None:
-        corrections.append(f"option {proposed!r} replaced with policy top option {top!r}")
+        basis = "rider selection" if selected else "policy top option"
+        corrections.append(f"option {proposed!r} replaced with {basis} {top!r}")
     top_minutes = next((o.added_minutes for o in decision.ranked_options if o.option == top), None)
     minutes_ok = plan.added_minutes == top_minutes
     if not minutes_ok:
@@ -84,7 +86,15 @@ def verify_plan(plan: Plan, decision: Decision) -> tuple[Plan, Verification]:
         "affected": affected,
     }
     unknown = unknown_station_codes(plan.message, *plan.steps)
-    if unknown:
+    if selected:
+        # Even a matching option label can carry directions for a rejected
+        # train or bus. Use the same feasible route text the rider saw.
+        update["message"] = selected.text
+        update["steps"] = [selected.text]
+        update["needs_human_decision"] = selected.option == "mitigation_trip"
+        if plan.message != selected.text or plan.steps != [selected.text]:
+            corrections.append("message and steps replaced with the rider's selected route")
+    elif unknown:
         # A station the KB does not know never reaches the rider: fall back to BART's own text.
         documented = (decision.documented_option or {}).get(
             "text"
@@ -172,13 +182,13 @@ def run_with_decision(
     }
     base = config or AgentConfig()
     flags = decision_flags(decision) if base.steering_enabled else []
-    card = build_card(decision) if flags else {}
+    card = build_card(decision, trip) if flags else {}
     cfg = AgentConfig(
         hooks_enabled=base.hooks_enabled,
         steering_enabled=base.steering_enabled,
         structured_output=True,
         required_option=decision.top_option,
-        case_key=case_key(decision.station, decision.elevator, decision.condition),
+        case_key=card.get("case_key"),
         decision_flags=flags,
         decision_card=card,
         decisions=base.decisions,
@@ -223,8 +233,25 @@ def _drive(report: RunReport, invoke) -> RunReport:
     except StructuredOutputException as exc:
         error = f"no Plan produced: {exc}"
 
-    final_plan, verification = verify_plan(model_plan, decision) if model_plan else (None, None)
     steering = built.option_steering
+    selected = None
+    held = False
+    if model_plan and decision_flags(decision):
+        # The SDK can proceed on a steering exception. Require an explicit
+        # answer again here, before the inbox ever sees a final message.
+        answer = steering.stored_answer(built.agent) if steering else None
+        if answer is None:
+            error = "A rider decision is required before sending this route."
+        else:
+            selected = rider_option(decision, answer)
+            if selected is None:
+                if answer == "decline":
+                    held = True
+                else:
+                    error = "The rider's selected route is unavailable."
+    final_plan, verification = None, None
+    if model_plan and not error and not held:
+        final_plan, verification = verify_plan(model_plan, decision, selected=selected)
     report.mechanisms = {
         "hook_cancellations": len(built.validator_hook.cancelled) if built.validator_hook else 0,
         "hook_cancelled_calls": built.validator_hook.cancelled if built.validator_hook else [],
@@ -235,6 +262,8 @@ def _drive(report: RunReport, invoke) -> RunReport:
         "model_calls": len(getattr(model, "calls", [])) or 0,
         "ablated": not (built.config.hooks_enabled and built.config.steering_enabled),
     }
+    if held:
+        report.mechanisms["held_after_decline"] = True
     report.model_plan = model_plan.model_dump() if model_plan else None
     report.final_plan = final_plan.model_dump() if final_plan else None
     report.verification = verification
@@ -258,13 +287,13 @@ def reopen_paused_run(
     if not config.session_id:
         raise ValueError("reopening a paused run needs config.session_id")
     flags = decision_flags(decision)
-    card = build_card(decision) if flags else {}
+    card = build_card(decision, trip) if flags else {}
     cfg = AgentConfig(
         hooks_enabled=config.hooks_enabled,
         steering_enabled=config.steering_enabled,
         structured_output=True,
         required_option=decision.top_option,
-        case_key=case_key(decision.station, decision.elevator, decision.condition),
+        case_key=card.get("case_key"),
         decision_flags=flags,
         decision_card=card,
         decisions=config.decisions,
@@ -282,7 +311,8 @@ def reopen_paused_run(
         final_plan=None,
         verification=None,
         mechanisms={},
-        interrupt={"id": interrupt_id, "name": "steering_input_draft_message", "reason": None},
+        # The app persists only the ID. Either draft_message or Plan may have paused.
+        interrupt={"id": interrupt_id, "name": None, "reason": None},
         card=card or None,
         _built=built,
         _decision=decision,
@@ -294,6 +324,8 @@ def resume_run(report: RunReport, answer: str) -> RunReport:
     agent state (persisted by the session manager) and in the caller's decisions dict."""
     if not report.paused or report._built is None:
         raise ValueError("report is not paused")
+    if answer not in ("accept", "decline"):
+        raise ValueError("answer must be 'accept' or 'decline'")
     built: BuiltAgent = report._built
     if built.option_steering is not None:
         built.option_steering.remember(built.agent, answer)
