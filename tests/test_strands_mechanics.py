@@ -7,8 +7,11 @@ steering Guide, one valid Plan, and zero network attempts.
 
 from datetime import datetime
 
+import pytest
+
+from agent.core import AgentConfig
 from agent.mock_model import MockModel
-from agent.run import run_one
+from agent.run import resume_run, run_one
 from policy import Trip
 from policy.sun import PACIFIC
 
@@ -72,8 +75,6 @@ def test_hook_cancel_then_steering_guide_then_valid_plan(no_network):
 
 def test_code_corrects_a_plan_that_disagrees_with_policy(no_network):
     """Even if the model slips past steering (ablation), the final plan is code's."""
-    from agent.core import AgentConfig
-
     bad_plan = {**PLAN, "input": {**PLAN["input"], "option": "mitigation_shuttle", "added_minutes": 99}}
     model = MockModel([_draft("mitigation_shuttle"), bad_plan])
     report = run_one(Trip("SANL", "EMBR"), FRAGMENT, WHEN, model, config=AgentConfig.ablated())
@@ -110,9 +111,6 @@ def _night_model():
 
 
 def test_after_dark_case_interrupts_once_then_resumes_and_remembers(tmp_path, no_network):
-    from agent.core import AgentConfig
-    from agent.run import resume_run
-
     decisions: dict[str, str] = {}
     cfg = AgentConfig(decisions=decisions, session_id="rider-night", session_dir=str(tmp_path))
 
@@ -151,3 +149,73 @@ def test_daytime_case_never_interrupts(no_network):
     model = MockModel([_draft("backtracking"), PLAN])
     report = run_one(Trip("SANL", "EMBR"), FRAGMENT, WHEN, model)
     assert not report.paused and report.mechanisms["steering_interrupts"] == 0 and report.card is None
+
+
+@pytest.mark.parametrize("answer,expected", [("accept", "transit"), ("decline", "mitigation_trip")])
+def test_a_direct_plan_still_needs_a_rider_and_uses_the_selected_instructions(answer, expected, no_network):
+    # The model skips draft_message and tries to send the infeasible daytime route.
+    model = MockModel([PLAN])
+    report = run_one(Trip("SANL", "EMBR"), FRAGMENT, NIGHT, model)
+    assert report.paused and report.final_plan is None and report.card["recommended"] == "transit"
+    assert report.interrupt["name"] == "steering_input_Plan"
+    resumed = resume_run(report, answer)
+    assert resumed.error is None and not resumed.paused
+    assert resumed.model_plan["option"] == "backtracking"
+    selected = next(o for o in report.decision["ranked_options"] if o["option"] == expected)
+    assert resumed.final_plan["option"] == expected
+    assert resumed.final_plan["message"] == selected["text"]
+    assert resumed.final_plan["steps"] == [selected["text"]]
+    assert resumed.final_plan["added_minutes"] is None
+    assert not resumed.verification.option_ok
+    assert no_network.attempts == []
+
+
+def test_an_invalid_answer_cannot_unpause_or_prime_later_approval(no_network):
+    choices = {}
+    config = AgentConfig(decisions=choices)
+    report = run_one(Trip("SANL", "EMBR"), FRAGMENT, NIGHT, _night_model(), config=config)
+    with pytest.raises(ValueError, match="accept.*decline"):
+        resume_run(report, "maybe")
+    assert report.paused and choices == {}
+    choices[report.card["case_key"]] = "maybe"
+    again = run_one(Trip("SANL", "EMBR"), FRAGMENT, NIGHT, _night_model(), config=config)
+    assert again.paused and again.final_plan is None
+    assert no_network.attempts == []
+
+
+def test_final_check_withholds_a_plan_if_the_interrupt_hook_does_not_run(monkeypatch, no_network):
+    from agent.option_steering import OptionOrderSteering
+
+    async def failed_hook(*args, **kwargs):
+        raise RuntimeError("the SDK catches steering errors and lets the tool proceed")
+
+    monkeypatch.setattr(OptionOrderSteering, "steer_before_tool", failed_hook)
+    report = run_one(Trip("SANL", "EMBR"), FRAGMENT, NIGHT, MockModel([PLAN]))
+    assert report.model_plan is not None
+    assert report.final_plan is None and "rider" in report.error
+    assert no_network.attempts == []
+
+
+def test_an_ablation_keeps_the_raw_proposal_without_releasing_a_flagged_route(no_network):
+    report = run_one(Trip("SANL", "EMBR"), FRAGMENT, NIGHT, MockModel([PLAN]), config=AgentConfig.ablated())
+    assert report.model_plan["option"] == "backtracking"
+    assert report.final_plan is None and "rider" in report.error
+    assert no_network.attempts == []
+
+
+def test_a_saved_answer_cannot_authorize_a_different_rider_or_later_outage(tmp_path, no_network):
+    config = AgentConfig(session_id="shared", session_dir=str(tmp_path))
+    trip = Trip("SANL", "EMBR")
+    original = run_one(trip, FRAGMENT, NIGHT, _night_model(), config=config)
+    resume_run(original, "accept")
+    later = run_one(trip, FRAGMENT, NIGHT.replace(day=13), _night_model(), config=config)
+    assert later.paused and later.card["case_key"] != original.card["case_key"]
+    other = run_one(
+        Trip("SANL", "EMBR", rider_id="another"),
+        FRAGMENT,
+        NIGHT,
+        _night_model(),
+        config=AgentConfig(decisions=config.decisions),
+    )
+    assert other.paused and other.card["case_key"] != original.card["case_key"]
+    assert no_network.attempts == []

@@ -1,8 +1,8 @@
 """``make demo-one``: one synthetic outage against one synthetic trip on the mock provider.
 
 Prints the policy engine's decision, every mechanism that fired (hook cancellation, steering
-guide), the model's Plan, and code's verification. Exits 1 if the final plan's option is not the
-policy engine's top feasible option.
+guide), the model's Plan, and code's verification. After dark, check the scripted rider's
+choice on both the first delivery and a repeat of the same case.
 """
 
 from __future__ import annotations
@@ -30,8 +30,8 @@ WHEN = datetime(2026, 9, 12, 8, 0, tzinfo=PACIFIC)
 NIGHT = datetime(2026, 9, 12, 23, 30, tzinfo=PACIFIC)  # after sunset, past the fixture's last train
 
 
-def after_dark_demo() -> int:
-    """The run pauses on a real Interrupt, the decision card is shown, the rider accepts, it resumes."""
+def after_dark_demo(answer: str = "accept") -> int:
+    """Pause on a real Interrupt, show the decision card, then resume with a scripted answer."""
     install_network_guard()
     decisions: dict[str, str] = {}
     cfg = AgentConfig(decisions=decisions)
@@ -48,21 +48,32 @@ def after_dark_demo() -> int:
     print("PAUSED     : run stopped with stop_reason=interrupt; decision card written for the rider:")
     print(f"             station   {card['station_name']} ({card['station']}), {card['elevator']}")
     print(f"             BART says {card['bart_option']}")
-    print(f"             recommend {card['recommended']} (+{card['added_minutes']} min)")
+    print(f"             recommend {card['recommended']} — {card['recommended_text']}")
+    print(f"             decline   {card['decline_text'] or 'No route sent.'}")
     print(f"             minutes   {card['minutes_basis']}")
     print(f"             flags     {card['flags']}")
     print(f"             source    {card['source_url']} (scraped {card['scraped_at']})")
     for r in card["rejected_options"]:
         print(f"             rejected  {r['option']}: {r['reason']}")
-    print("rider      : accept")
-    resumed = resume_run(report, "accept")
-    print(f"RESUMED    : final plan option={resumed.final_plan['option']} verified={resumed.verification}")
+    print(f"question   : {card['question']}")
+    print(f"rider      : {answer} (scripted)")
+    resumed = resume_run(report, answer)
+    selected = card["recommended"] if answer == "accept" else card["decline_option"]
+    directions = card["recommended_text"] if answer == "accept" else card["decline_text"]
+    sent = resumed.final_plan or {}
+    print(f"RESUMED    : final plan option={sent.get('option')} verified={resumed.verification}")
+    print(f"message    : {sent.get('message')}")
     print(f"remembered : {decisions}")
     cfg2 = AgentConfig(decisions=decisions)
     again = run_one(TRIP, FRAGMENT, NIGHT, MockModel.from_fixture("demo_one_night"), config=cfg2)
     n_int = again.mechanisms["steering_interrupts"]
-    print(f"same case  : paused={again.paused} interrupts={n_int} option={again.final_plan['option']}")
-    ok = resumed.final_plan["option"] == d["top_option"] and not again.paused
+    print(f"same case  : paused={again.paused} interrupts={n_int} option={(again.final_plan or {}).get('option')}")
+    ok = all(
+        not run.paused and not run.error
+        and (run.final_plan or {}).get("option") == selected
+        and (run.final_plan or {}).get("message") == directions
+        for run in (resumed, again)
+    )
     print(f"RESULT     : pause, resume, remembered: {ok}")
     return 0 if ok else 1
 
@@ -76,7 +87,7 @@ def main() -> int:
         setup_file_tracing(trace_path)
         print(f"tracing    : every span -> {trace_path}")
     if "--after-dark" in args:
-        return after_dark_demo()
+        return after_dark_demo("decline" if "--decline" in args else "accept")
     install_network_guard()
     report = run_one(TRIP, FRAGMENT, WHEN, MockModel.from_fixture("demo_one"))
     d = report.decision

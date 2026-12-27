@@ -29,10 +29,18 @@ with the workaround already worked out. Entry for the
    `BeforeToolCall` hook cancels any call naming a station or elevator not in the KB. A steering
    handler (`strands.vended_plugins.steering`) guides `draft_message` back to the policy engine's
    top option. The run ends in a structured `Plan`.
-5. **Verify (code).** The Plan's option, minutes, and affected flag are overwritten from the policy
-   engine if the model disagreed; the disagreement is recorded, not hidden.
+5. **Verify (code).** The verifier corrects the option, minutes, and affected flag. It keeps the
+   model's original proposal for evaluation.
 
-Models propose. Code decides.
+**Rider decisions in the local replay app (`src/app`).** After dark or at the last train, the agent
+pauses even if the model skips the draft and submits a `Plan` directly. The final check requires a
+rider answer and uses the instructions printed on the card. `accept` selects the recommendation.
+`decline` selects instructions for asking a Station Agent about a Mitigation Trip if offered.
+Declining that fallback sends no route. The app never books a ride.
+
+The app remembers a choice for the same rider, trip, outage timestamp, risk flags, and offered
+routes. If the trip or options change while a card is pending, replay the archive for a fresh card.
+The separate `le_dispatch` package has its own decision flow.
 
 ## Quickstart (offline, no keys, no network)
 
@@ -40,6 +48,7 @@ Models propose. Code decides.
 make setup      # .venv with Python 3.12
 make verify     # lint, tests, evals, ablation, README claim check, secret scan
 make demo-one   # one synthetic outage against one synthetic trip: decision, mechanisms, plan
+make demo-one ARGS="--after-dark --decline"  # scripted decline and repeat of the same case
 make replay     # every eval case -> results/replay.md; archived feed -> rider inbox; quiet report
 make app        # the rider app on http://127.0.0.1:8000 (register a trip, inbox, replay timeline)
 ```
